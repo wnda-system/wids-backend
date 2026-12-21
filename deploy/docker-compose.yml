@@ -1,0 +1,86 @@
+# WNDA System: the whole central stack on one host.
+# Run from this folder:  docker compose up -d --build
+# wids-frontend must be checked out next to wids-backend (see FRONTEND_DIR).
+name: wnda
+
+x-backend: &backend
+  build:
+    context: ..
+  image: wnda/wids-backend:local
+  restart: unless-stopped
+  environment:
+    WIDS_DATABASE_URL: postgres://wids:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/wids?sslmode=disable
+    WIDS_PUBLIC_ORIGIN: ${WIDS_PUBLIC_ORIGIN:-https://localhost}
+    WIDS_BLOB_DIR: /data/blobs
+    WIDS_COOKIE_SECURE: "true"
+    WIDS_LOG_LEVEL: ${WIDS_LOG_LEVEL:-info}
+    TZ: ${TZ:-Asia/Bangkok}
+  volumes:
+    - blobs:/data/blobs
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: wids
+      POSTGRES_USER: wids
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: ${TZ:-Asia/Bangkok}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wids -d wids"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    # No ports: only containers on this network can reach the database.
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["migrate", "up"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  serve:
+    <<: *backend
+    command: ["serve"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "/wids", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  worker:
+    <<: *backend
+    command: ["worker"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  caddy:
+    build:
+      context: .
+      dockerfile: caddy.Dockerfile
+      additional_contexts:
+        frontend: ${FRONTEND_DIR:-../../wids-frontend}
+    image: wnda/wids-caddy:local
+    restart: unless-stopped
+    environment:
+      WIDS_SITES: ${WIDS_SITES:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - serve
+
+volumes:
+  pgdata:
+  blobs:
+  caddy_data:
+  caddy_config:

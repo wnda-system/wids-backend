@@ -1,0 +1,38 @@
+{
+	# No public ACME: certificates come from Caddy's own local CA.
+	# Copy its root (see README) to every browser and sensor that connects.
+	local_certs
+	admin off
+}
+
+{$WIDS_SITES} {
+	tls internal
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy serve:8080 {
+			# Stream Server-Sent Events immediately instead of buffering.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

@@ -1,0 +1,6 @@
+.env
+/data/
+/bin/
+*.exe
+/deploy/backups/
+/deploy/caddy-root.crt

@@ -1,0 +1,1380 @@
+openapi: 3.0.3
+info:
+  title: WNDA WIDS backend API
+  version: 0.1.0
+  description: |
+    Central API of WNDA System. Two kinds of client use it:
+
+    - **Capture devices** call `/ingest/*`. They authenticate with `X-Device-Key`
+      and always open the connection themselves (outbound HTTPS only).
+    - **The dashboard** authenticates with an httpOnly session cookie. It must be
+      served from the same origin as this API. Mutating requests must send an
+      `Origin` header that matches the server; anything else is rejected
+      (CSRF protection).
+
+    Timestamps in `/ingest/*` are Unix epoch seconds, as the device produces them.
+    Every other part of the API uses RFC 3339 date-times.
+    Errors use RFC 9457 Problem Details (`application/problem+json`).
+servers:
+  - url: /api/v1
+
+tags:
+  - name: ingest
+  - name: auth
+  - name: dashboard
+  - name: admin
+  - name: system
+
+paths:
+  # ---------------------------------------------------------------- ingest
+  /ingest/features:
+    post:
+      tags: [ingest]
+      operationId: ingestFeatures
+      summary: Store a batch of per-second feature windows with on-device detection results
+      security: [{ deviceKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FeatureBatch' }
+      responses:
+        '200':
+          description: Stored. Windows already stored for the same second are replaced, so a device can retry safely.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IngestResult' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/alerts:
+    post:
+      tags: [ingest]
+      operationId: ingestAlerts
+      summary: Create or update alerts raised on the device
+      description: |
+        Alerts are upserted on `(device, edge_event_id)`. The device merges detections
+        less than 3 s apart into one event. It sends the event again with the same
+        `edge_event_id` whenever the event grows, so the server always holds its true
+        duration. Fields set by people, such as status and comments, are never
+        overwritten.
+      security: [{ deviceKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EdgeAlertBatch' }
+      responses:
+        '200':
+          description: Stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IngestResult' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/heartbeats:
+    post:
+      tags: [ingest]
+      operationId: ingestHeartbeat
+      summary: Report device health and the access points it currently sees
+      security: [{ deviceKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Heartbeat' }
+      responses:
+        '200':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HeartbeatResponse' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/status:
+    post:
+      tags: [ingest]
+      operationId: ingestStatus
+      summary: Replace the device's latest model status
+      security: [{ deviceKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SensorStatus' }
+      responses:
+        '204': { description: Stored }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/training:
+    post:
+      tags: [ingest]
+      operationId: ingestTraining
+      summary: Replace the device's latest training-data info
+      security: [{ deviceKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TrainingInfo' }
+      responses:
+        '204': { description: Stored }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/chunks/{chunkId}:
+    put:
+      tags: [ingest]
+      operationId: uploadChunk
+      summary: Upload a raw capture chunk as evidence for an alert
+      description: |
+        The body is the gzip CSV chunk, with client MAC addresses already pseudonymised.
+        Uploading the same chunk again for the same alert changes nothing.
+      security: [{ deviceKey: [] }]
+      parameters:
+        - name: chunkId
+          in: path
+          required: true
+          description: File name of the chunk on the device without extension, e.g. `capture_20261220_140500`.
+          schema: { type: string, pattern: '^[A-Za-z0-9_.-]{1,128}$' }
+        - name: alert_event_id
+          in: query
+          required: true
+          description: '`edge_event_id` of the alert this chunk backs.'
+          schema: { type: string, maxLength: 128 }
+        - name: start
+          in: query
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: end
+          in: query
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: X-Content-SHA256
+          in: header
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Blob' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/captures:
+    get:
+      tags: [ingest]
+      operationId: pollCapture
+      summary: The packet capture the device should be working on, if any
+      security: [{ deviceKey: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureJob' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/captures/{captureId}/report:
+    post:
+      tags: [ingest]
+      operationId: reportCapture
+      summary: Report the progress of a packet capture. 409 = the capture is already closed.
+      security: [{ deviceKey: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptureReport' }
+      responses:
+        '204': { description: Stored }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /ingest/captures/{captureId}/file:
+    put:
+      tags: [ingest]
+      operationId: uploadCaptureFile
+      summary: Upload the finished capture (gzip CSV, client MAC addresses already pseudonymised)
+      security: [{ deviceKey: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+        - name: X-Content-SHA256
+          in: header
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '204': { description: Stored }
+        default: { $ref: '#/components/responses/Problem' }
+
+  # ---------------------------------------------------------------- auth
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Logged in. Sets the `wids_session` cookie.
+          headers:
+            Set-Cookie: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      security: [{ session: [] }]
+      responses:
+        '204':
+          description: Logged out. Clears the cookie.
+          headers:
+            Set-Cookie: { schema: { type: string } }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /auth/me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Me' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  # ---------------------------------------------------------------- dashboard
+  /overview:
+    get:
+      tags: [dashboard]
+      operationId: getOverview
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: KPIs and charts for the Overview page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Overview' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /timeseries:
+    get:
+      tags: [dashboard]
+      operationId: getTimeseries
+      summary: Feature values over time, averaged into buckets
+      security: [{ session: [] }]
+      parameters:
+        - { name: device_id, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+        - name: metrics
+          in: query
+          required: true
+          description: Feature names, comma separated, e.g. `frames,deauth,a_score`.
+          style: form
+          explode: false
+          schema: { type: array, maxItems: 8, items: { type: string } }
+        - name: step
+          in: query
+          description: Bucket size in seconds. The server picks one if omitted.
+          schema: { type: integer, minimum: 1, maximum: 86400 }
+      responses:
+        '200':
+          description: Points
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Timeseries' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /alerts:
+    get:
+      tags: [dashboard]
+      operationId: listAlerts
+      security: [{ session: [] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/AlertStatus' } }
+        - { name: confidence, in: query, schema: { $ref: '#/components/schemas/Confidence' } }
+        - { name: detector, in: query, schema: { $ref: '#/components/schemas/Detector' } }
+        - { name: type, in: query, description: 'Alerts whose `types` contain this value.', schema: { type: string } }
+        - { name: device_id, in: query, schema: { type: integer, format: int64 } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Newest first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertPage' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /alerts/stream:
+    get:
+      tags: [dashboard]
+      operationId: streamAlerts
+      summary: Server-Sent Events. Event `alert` carries an Alert whenever one is created or changes.
+      description: A comment line is sent every 20 s to keep proxies from closing the connection.
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /alerts/{alertId}:
+    get:
+      tags: [dashboard]
+      operationId: getAlert
+      security: [{ session: [] }]
+      parameters: [{ $ref: '#/components/parameters/AlertId' }]
+      responses:
+        '200':
+          description: Alert with its action history
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertDetail' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /alerts/{alertId}/status:
+    post:
+      tags: [dashboard]
+      operationId: setAlertStatus
+      summary: Change an alert's status (admin)
+      security: [{ session: [] }]
+      parameters: [{ $ref: '#/components/parameters/AlertId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertStatusUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertDetail' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /alerts/{alertId}/evidence:
+    get:
+      tags: [dashboard]
+      operationId: listAlertEvidence
+      security: [{ session: [] }]
+      parameters: [{ $ref: '#/components/parameters/AlertId' }]
+      responses:
+        '200':
+          description: Evidence files
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Blob' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /blobs/{blobId}/download:
+    get:
+      tags: [dashboard]
+      operationId: downloadBlob
+      security: [{ session: [] }]
+      parameters:
+        - { name: blobId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: File content
+          headers:
+            Content-Disposition: { schema: { type: string } }
+          content:
+            application/gzip:
+              schema: { type: string, format: binary }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /access-points:
+    get:
+      tags: [dashboard]
+      operationId: listAccessPoints
+      security: [{ session: [] }]
+      parameters:
+        - { name: classification, in: query, schema: { $ref: '#/components/schemas/ApClassification' } }
+        - { name: q, in: query, description: Search in SSID or BSSID, schema: { type: string } }
+      responses:
+        '200':
+          description: Access points seen by any device, most recently seen first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AccessPoint' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /access-points/{bssid}:
+    patch:
+      tags: [dashboard]
+      operationId: updateAccessPoint
+      summary: Classify an access point (admin). Setting `authorized` adds it to the allowlist.
+      security: [{ session: [] }]
+      parameters:
+        - { name: bssid, in: path, required: true, schema: { type: string, pattern: '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccessPointUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccessPoint' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /devices:
+    get:
+      tags: [dashboard]
+      operationId: listDevices
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Devices
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Device' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /devices/{deviceId}:
+    get:
+      tags: [dashboard]
+      operationId: getDevice
+      security: [{ session: [] }]
+      parameters:
+        - { name: deviceId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Device
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /devices/{deviceId}/status:
+    get:
+      tags: [dashboard]
+      operationId: getDeviceStatus
+      security: [{ session: [] }]
+      parameters:
+        - { name: deviceId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Latest status. 404 until the device has sent one.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SensorStatus' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /devices/{deviceId}/training:
+    get:
+      tags: [dashboard]
+      operationId: getDeviceTraining
+      security: [{ session: [] }]
+      parameters:
+        - { name: deviceId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Latest training-data info. 404 until the device has sent one.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrainingInfo' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /captures:
+    get:
+      tags: [admin]
+      operationId: listCaptures
+      summary: Latest 50 packet captures, newest first
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Captures
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Capture' }
+        default: { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [admin]
+      operationId: createCapture
+      summary: Ask a sensor to record packets. Live detection on it pauses until the capture ends.
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptureCreate' }
+      responses:
+        '201':
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capture' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /captures/{captureId}/stop:
+    post:
+      tags: [admin]
+      operationId: stopCapture
+      summary: Cancel a queued capture or end a running one early. What was recorded is kept.
+      security: [{ session: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capture' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /captures/{captureId}/marks:
+    post:
+      tags: [admin]
+      operationId: startCaptureMark
+      summary: Field test only. An attack starts now.
+      security: [{ session: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptureMarkCreate' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capture' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /captures/{captureId}/marks/end:
+    post:
+      tags: [admin]
+      operationId: endCaptureMark
+      summary: The running attack ends now
+      security: [{ session: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capture' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /captures/{captureId}/marks/{markId}:
+    delete:
+      tags: [admin]
+      operationId: deleteCaptureMark
+      summary: Remove a wrong mark while the capture is open
+      security: [{ session: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+        - { name: markId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capture' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /captures/{captureId}/file:
+    get:
+      tags: [admin]
+      operationId: downloadCaptureFile
+      summary: Download the packets
+      security: [{ session: [] }]
+      parameters:
+        - { name: captureId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: File content
+          headers:
+            Content-Disposition: { schema: { type: string } }
+          content:
+            application/gzip:
+              schema: { type: string, format: binary }
+        default: { $ref: '#/components/responses/Problem' }
+
+  # ---------------------------------------------------------------- admin
+  /users:
+    get:
+      tags: [admin]
+      operationId: listUsers
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Users
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/User' }
+        default: { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [admin]
+      operationId: createUser
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserCreate' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /users/{userId}:
+    patch:
+      tags: [admin]
+      operationId: updateUser
+      security: [{ session: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserUpdate' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        default: { $ref: '#/components/responses/Problem' }
+    delete:
+      tags: [admin]
+      operationId: deleteUser
+      security: [{ session: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '204': { description: Deleted }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /settings:
+    get:
+      tags: [admin]
+      operationId: getSettings
+      security: [{ session: [] }]
+      responses:
+        '200':
+          description: Settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        default: { $ref: '#/components/responses/Problem' }
+    put:
+      tags: [admin]
+      operationId: updateSettings
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Settings' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  /audit-log:
+    get:
+      tags: [admin]
+      operationId: listAuditLog
+      security: [{ session: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Newest first
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditPage' }
+        default: { $ref: '#/components/responses/Problem' }
+
+  # ---------------------------------------------------------------- system
+  /healthz:
+    get:
+      tags: [system]
+      operationId: healthz
+      security: []
+      responses:
+        '200': { description: Process is up }
+  /readyz:
+    get:
+      tags: [system]
+      operationId: readyz
+      security: []
+      responses:
+        '200': { description: Database reachable }
+        '503': { description: Not ready }
+
+components:
+  securitySchemes:
+    deviceKey:
+      type: apiKey
+      in: header
+      name: X-Device-Key
+    session:
+      type: apiKey
+      in: cookie
+      name: wids_session
+
+  parameters:
+    AlertId:
+      name: alertId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+
+  responses:
+    Problem:
+      description: Error
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    Problem:
+      type: object
+      required: [title, status]
+      properties:
+        type: { type: string, default: about:blank }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+
+    # ---- enums
+    Detector:
+      type: string
+      description: 'A = anomaly model (ensemble of a Gaussian mixture, per-feature tails and ECOD; threshold calibrated to at most 1 alarm/h), B = rules, A+B = both, system = raised by the server (e.g. sensor offline). Devices never send `system`.'
+      enum: [A, B, A+B, system]
+      x-enum-varnames: [A, B, AB, System]
+    Confidence:
+      type: string
+      description: |
+        `rule` = an attack-specific rule fired. `info` = only general traffic features stood out.
+        `low` = model A alone while still learning. `normal` = model A alone after it is trusted.
+        `system` = raised by the server, e.g. sensor offline.
+      enum: [rule, info, low, normal, system]
+    AlertStatus:
+      type: string
+      enum: [open, acknowledged, resolved, false_positive]
+    ApClassification:
+      type: string
+      enum: [unknown, authorized, neighbor, suspected_rogue]
+    Role:
+      type: string
+      enum: [admin, viewer]
+
+    # ---- ingest
+    FeatureWindow:
+      type: object
+      required: [win, features]
+      properties:
+        win: { type: integer, format: int64, description: Epoch second the window starts. }
+        features:
+          type: object
+          description: Feature values by name (see wids-edge analysis/features.py). Usually all 36 features of FEATURE_VERSION, but may be a subset. Never NaN; send null-free numbers only.
+          additionalProperties: { type: number, format: double }
+        a_score: { type: number, format: double, nullable: true, description: 'Model A anomaly score (higher = rarer, capped at 7; compare with the sensor''s threshold).' }
+        a_alert: { type: boolean, default: false }
+        b_alert: { type: boolean, default: false }
+    FeatureBatch:
+      type: object
+      required: [feature_version, windows]
+      properties:
+        feature_version: { type: integer }
+        windows:
+          type: array
+          minItems: 1
+          maxItems: 600
+          items: { $ref: '#/components/schemas/FeatureWindow' }
+
+    EdgeAlert:
+      type: object
+      required: [edge_event_id, start, end, seconds, detector, types, confidence]
+      properties:
+        edge_event_id: { type: string, maxLength: 128, description: 'Unique per device, stable while the event grows.' }
+        start: { type: integer, format: int64 }
+        end: { type: integer, format: int64 }
+        seconds: { type: integer, minimum: 1 }
+        detector: { $ref: '#/components/schemas/Detector' }
+        types: { type: array, items: { type: string } }
+        confidence: { $ref: '#/components/schemas/Confidence' }
+        peak_score: { type: number, format: double, nullable: true }
+        features:
+          type: object
+          description: Feature values that triggered the alert.
+          additionalProperties: { type: number, format: double }
+        details:
+          type: object
+          description: Extra evidence, e.g. `new_bssids`.
+          additionalProperties: true
+        explain: { type: array, items: { type: string } }
+    EdgeAlertBatch:
+      type: object
+      required: [alerts]
+      properties:
+        alerts:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items: { $ref: '#/components/schemas/EdgeAlert' }
+
+    ApObservation:
+      type: object
+      required: [bssid, last_seen]
+      properties:
+        bssid: { type: string, pattern: '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' }
+        ssid: { type: string, nullable: true }
+        channel: { type: integer, nullable: true }
+        signal_dbm: { type: number, nullable: true }
+        first_seen: { type: integer, format: int64, nullable: true }
+        last_seen: { type: integer, format: int64 }
+    Heartbeat:
+      type: object
+      required: [sent_at, running]
+      properties:
+        sent_at: { type: integer, format: int64 }
+        running: { type: boolean }
+        uptime_s: { type: integer, format: int64, nullable: true }
+        frames_total: { type: integer, format: int64, nullable: true }
+        restarts: { type: integer, nullable: true }
+        iface: { type: string, nullable: true }
+        channel: { type: string, nullable: true, description: 'e.g. "100 HT40+".' }
+        cpu_percent: { type: number, nullable: true }
+        temp_c: { type: number, nullable: true }
+        disk_free_gb: { type: number, nullable: true }
+        raw_dir_mb: { type: number, nullable: true }
+        clock_offset_ms: { type: number, nullable: true }
+        spool_pending: { type: integer, nullable: true, description: Items waiting in the device's local spool. }
+        width: { type: string, nullable: true, description: 'Channel width, e.g. "HT40+".' }
+        dfs_warning: { type: boolean, nullable: true }
+        model_ready: { type: boolean, nullable: true, description: Model A has been trained. }
+        model_trusted: { type: boolean, nullable: true, description: Model A has a large enough baseline to be trusted. }
+        model_version: { type: string, nullable: true }
+        software_version: { type: string, nullable: true }
+        error: { type: string, nullable: true }
+        access_points:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/ApObservation' }
+    HeartbeatResponse:
+      type: object
+      required: [server_time]
+      properties:
+        server_time: { type: integer, format: int64, description: Lets the device estimate clock offset. }
+    IngestResult:
+      type: object
+      required: [accepted]
+      properties:
+        accepted: { type: integer }
+
+    # ---- auth
+    BrainStatus:
+      type: object
+      required: [power, level, a_trusted]
+      properties:
+        power: { type: number, format: double }
+        level: { type: string }
+        coverage: { type: number, format: double }
+        stability: { type: number, format: double }
+        fa_score: { type: number, format: double }
+        fa_events_per_hour: { type: number, format: double, nullable: true }
+        fa_hours_measured: { type: integer }
+        coverage_grid:
+          type: array
+          description: 7 rows (Monday first) x 24 hours, each 0..1.
+          items: { type: array, items: { type: number, format: double } }
+        hours_of_data: { type: number, format: double }
+        train_windows: { type: integer, format: int64 }
+        last_fit: { type: integer, format: int64, nullable: true, description: Epoch second of the latest refit. }
+        next_retrain_in: { type: integer, nullable: true }
+        protected_ssids: { type: array, items: { type: string } }
+        a_trusted: { type: boolean }
+        a_distrust_since: { type: integer, format: int64, nullable: true }
+        train_policy: { type: string }
+        learning_paused: { type: boolean }
+    DetectorRule:
+      type: object
+      required: [feature, meaning]
+      properties:
+        feature: { type: string }
+        meaning: { type: string }
+        limit: { type: number, format: double, nullable: true }
+    DetectorStatus:
+      type: object
+      required: [a_threshold, single_occurrence, flood_limits]
+      properties:
+        a_threshold: { type: number, format: double }
+        a_threshold_source: { type: string, nullable: true }
+        single_occurrence: { type: array, items: { $ref: '#/components/schemas/DetectorRule' } }
+        flood_limits: { type: array, items: { $ref: '#/components/schemas/DetectorRule' } }
+    ShadowModel:
+      type: object
+      required: [key, state]
+      properties:
+        key: { type: string, enum: [lightgbm, model_c] }
+        state: { type: string, enum: [not_configured, waiting, running, failing] }
+        model: { type: string, nullable: true }
+        revision: { type: string, nullable: true }
+        last_run: { type: integer, format: int64, nullable: true }
+        last_error: { type: string, nullable: true }
+        last_error_at: { type: integer, format: int64, nullable: true }
+        windows_24h: { type: integer, format: int64, nullable: true }
+        non_normal_share_24h: { type: number, format: double, nullable: true }
+        by_class_24h: { type: object, additionalProperties: { type: integer, format: int64 } }
+        stats:
+          type: object
+          description: Model-specific counters, e.g. chunks_done, queue, mean_run_s, calls_ok, latency_ms.
+          additionalProperties: { type: number, format: double, nullable: true }
+    PendingAp:
+      type: object
+      required: [bssid, ssids, first_seen, last_seen, seconds, local_admin]
+      properties:
+        bssid: { type: string, pattern: '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' }
+        ssids: { type: array, items: { type: string } }
+        first_seen: { type: integer, format: int64 }
+        last_seen: { type: integer, format: int64 }
+        seconds: { type: integer, format: int64 }
+        signal: { type: number, format: double, nullable: true }
+        local_admin: { type: boolean }
+    SensorStatus:
+      type: object
+      required: [sent_at]
+      properties:
+        sent_at: { type: integer, format: int64 }
+        brain: { $ref: '#/components/schemas/BrainStatus' }
+        detector: { $ref: '#/components/schemas/DetectorStatus' }
+        shadow_models: { type: array, maxItems: 10, items: { $ref: '#/components/schemas/ShadowModel' } }
+        pending_aps: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/PendingAp' } }
+        transmitters_last_min: { type: integer, nullable: true }
+        kpi: { $ref: '#/components/schemas/SensorKpi' }
+        raw_file: { type: string, nullable: true }
+        baseline_dirs: { type: array, items: { type: string } }
+        log: { type: array, maxItems: 50, items: { type: string, maxLength: 500 } }
+    TrainingPolicy:
+      type: object
+      required: [mode, days, chosen, excludes, raw_retention, feat_retention]
+      properties:
+        mode: { type: string, enum: [roll, pick, all] }
+        days: { type: integer, minimum: 7 }
+        chosen: { type: array, items: { type: string, format: date } }
+        excludes:
+          type: array
+          items:
+            type: object
+            required: [start, end]
+            properties:
+              start: { type: integer, format: int64 }
+              end: { type: integer, format: int64 }
+              reason: { type: string, maxLength: 80 }
+              auto: { type: boolean }
+        pause_until: { type: integer, format: int64, nullable: true }
+        raw_retention: { $ref: '#/components/schemas/EdgeRetention' }
+        feat_retention: { $ref: '#/components/schemas/EdgeRetention' }
+    EdgeRetention:
+      type: object
+      required: [enabled, days]
+      properties:
+        enabled: { type: boolean }
+        days: { type: integer, minimum: 7 }
+    TrainingInfo:
+      type: object
+      required: [now, policy, days]
+      properties:
+        now: { type: integer, format: int64 }
+        policy: { $ref: '#/components/schemas/TrainingPolicy' }
+        policy_text: { type: string }
+        paused: { type: boolean }
+        min_days: { type: integer }
+        days:
+          type: array
+          items:
+            type: object
+            required: [date, weekday, hour_secs, seconds, flagged, selected]
+            properties:
+              date: { type: string, format: date }
+              weekday: { type: integer, description: 0 = Monday }
+              hour_secs: { type: array, items: { type: integer } }
+              seconds: { type: integer }
+              flagged: { type: integer }
+              selected: { type: integer }
+        selected_seconds: { type: integer, format: int64 }
+        coverage: { type: number, format: double }
+        trained_on: { type: integer, format: int64 }
+        raw_files: { type: integer, format: int64 }
+        raw_bytes: { type: integer, format: int64 }
+        features_bytes: { type: integer, format: int64 }
+        would_delete_files: { type: integer, format: int64 }
+        would_delete_bytes: { type: integer, format: int64 }
+        would_delete_rows: { type: integer, format: int64 }
+        last_cleanup_day: { type: string, nullable: true }
+        cleanup_hour: { type: integer }
+    CaptureState:
+      type: string
+      enum: [queued, starting, capturing, saving, done, failed, cancelled]
+      x-enum-varnames: [CaptureQueued, CaptureStarting, CaptureCapturing, CaptureSaving, CaptureDone, CaptureFailed, CaptureCancelled]
+    CaptureProfile:
+      type: string
+      description: quick = short recording; field = experiment with marked attack periods (AWID3-compatible columns).
+      enum: [quick, field]
+      x-enum-varnames: [CaptureQuick, CaptureField]
+    CaptureWidth:
+      type: string
+      enum: [HT20, HT40+, HT40-, 80MHz]
+      x-enum-varnames: [WidthHT20, WidthHT40Plus, WidthHT40Minus, Width80]
+    CaptureAttack:
+      type: string
+      enum: [Deauth, Disas, (Re)Assoc, RogueAP, Evil_Twin, Krack, Kr00k, SSDP, Other]
+      x-enum-varnames: [AttackDeauth, AttackDisas, AttackReAssoc, AttackRogueAP, AttackEvilTwin, AttackKrack, AttackKr00k, AttackSSDP, AttackOther]
+    CapturePmf:
+      type: string
+      enum: ['on', 'off', unknown]
+      x-enum-varnames: [PmfOn, PmfOff, PmfUnknown]
+    CaptureCreate:
+      type: object
+      required: [device_id, profile, channel, width, duration_s]
+      properties:
+        device_id: { type: integer, format: int64 }
+        profile: { $ref: '#/components/schemas/CaptureProfile' }
+        experiment: { type: string, maxLength: 120 }
+        channel: { type: integer, minimum: 1, maximum: 233 }
+        width: { $ref: '#/components/schemas/CaptureWidth' }
+        duration_s: { type: integer, minimum: 5, maximum: 86400, description: Always limited because detection is paused meanwhile. quick = 3600 at most. }
+        max_packets: { type: integer, minimum: 1, maximum: 100000, nullable: true, description: quick only. Empty = 100000. }
+    CaptureMarkCreate:
+      type: object
+      required: [attack, pmf]
+      properties:
+        attack: { $ref: '#/components/schemas/CaptureAttack' }
+        pmf: { $ref: '#/components/schemas/CapturePmf' }
+        notes: { type: string, maxLength: 200 }
+    CaptureMark:
+      type: object
+      required: [id, start, attack, pmf, notes]
+      properties:
+        id: { type: integer, format: int64 }
+        start: { type: string, format: date-time }
+        end: { type: string, format: date-time, nullable: true }
+        attack: { $ref: '#/components/schemas/CaptureAttack' }
+        pmf: { $ref: '#/components/schemas/CapturePmf' }
+        notes: { type: string }
+    Capture:
+      type: object
+      required: [id, device_id, device_name, profile, experiment, channel, width, duration_s, state, stop_requested, packets, username, created_at, marks, file_available]
+      properties:
+        id: { type: integer, format: int64 }
+        device_id: { type: integer, format: int64 }
+        device_name: { type: string }
+        profile: { $ref: '#/components/schemas/CaptureProfile' }
+        experiment: { type: string }
+        channel: { type: integer }
+        width: { $ref: '#/components/schemas/CaptureWidth' }
+        duration_s: { type: integer }
+        max_packets: { type: integer, nullable: true }
+        state: { $ref: '#/components/schemas/CaptureState' }
+        stop_requested: { type: boolean }
+        packets: { type: integer, format: int64 }
+        filename: { type: string, nullable: true, description: Name of the original file on the sensor. }
+        message: { type: string, nullable: true, description: 'Error or note, e.g. why there is no file to download.' }
+        detection_resumed: { type: boolean, nullable: true, description: 'false = the live monitor was paused for this capture and is not running again yet; null = it was not paused.' }
+        username: { type: string }
+        created_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time, nullable: true }
+        finished_at: { type: string, format: date-time, nullable: true }
+        marks: { type: array, items: { $ref: '#/components/schemas/CaptureMark' } }
+        file_available: { type: boolean }
+        file_size: { type: integer, format: int64, nullable: true }
+        ground_truth_csv: { type: string, nullable: true, description: Field test. The ground-truth file in the sensor's clock. }
+    CaptureJob:
+      type: object
+      required: [server_time_ms]
+      properties:
+        server_time_ms: { type: integer, format: int64 }
+        capture: { $ref: '#/components/schemas/Capture' }
+    CaptureReport:
+      type: object
+      required: [state]
+      properties:
+        state: { $ref: '#/components/schemas/CaptureState' }
+        packets: { type: integer, format: int64 }
+        filename: { type: string, maxLength: 200 }
+        message: { type: string, maxLength: 500 }
+        detection_resumed: { type: boolean }
+        ground_truth_csv: { type: string, maxLength: 200000 }
+    SensorKpi:
+      type: object
+      description: Averages over the last minute, computed by the sensor.
+      properties:
+        frames_per_s: { type: number, format: double }
+        data_per_s: { type: number, format: double }
+        encrypted_pct: { type: number, format: double }
+        retry_pct: { type: number, format: double }
+        signal_dbm: { type: number, format: double }
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64 }
+        password: { type: string, minLength: 1, maxLength: 256 }
+    Me:
+      type: object
+      required: [id, username, role]
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+
+    # ---- dashboard
+    CountByKey:
+      type: object
+      required: [key, count]
+      properties:
+        key: { type: string }
+        count: { type: integer, format: int64 }
+    SeriesPoint:
+      type: object
+      required: [t, count]
+      properties:
+        t: { type: string, format: date-time }
+        count: { type: integer, format: int64 }
+    Overview:
+      type: object
+      required: [open_alerts, open_by_confidence, alerts_24h, devices_online, devices_total, frames_per_sec, new_aps_24h, top_types_7d, alerts_hourly_24h, alerts_daily_7d]
+      properties:
+        open_alerts: { type: integer, format: int64 }
+        open_by_confidence: { type: array, items: { $ref: '#/components/schemas/CountByKey' } }
+        alerts_24h: { type: integer, format: int64 }
+        devices_online: { type: integer }
+        devices_total: { type: integer }
+        frames_per_sec: { type: number, description: Average over the last 60 s across all devices. }
+        new_aps_24h: { type: integer, format: int64 }
+        top_types_7d: { type: array, items: { $ref: '#/components/schemas/CountByKey' } }
+        alerts_hourly_24h: { type: array, items: { $ref: '#/components/schemas/SeriesPoint' } }
+        alerts_daily_7d: { type: array, items: { $ref: '#/components/schemas/SeriesPoint' } }
+
+    Timeseries:
+      type: object
+      required: [step, metrics, points]
+      properties:
+        step: { type: integer }
+        metrics: { type: array, items: { type: string } }
+        points:
+          type: array
+          items:
+            type: object
+            required: [t, values]
+            properties:
+              t: { type: string, format: date-time }
+              values:
+                type: object
+                additionalProperties: { type: number, format: double, nullable: true }
+
+    Alert:
+      type: object
+      required: [id, device_id, device_name, edge_event_id, start, end, seconds, detector, types, confidence, status, explain, features, details, evidence_count, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        device_id: { type: integer, format: int64 }
+        device_name: { type: string }
+        edge_event_id: { type: string }
+        start: { type: string, format: date-time }
+        end: { type: string, format: date-time }
+        seconds: { type: integer }
+        detector: { $ref: '#/components/schemas/Detector' }
+        types: { type: array, items: { type: string } }
+        confidence: { $ref: '#/components/schemas/Confidence' }
+        peak_score: { type: number, format: double, nullable: true }
+        status: { $ref: '#/components/schemas/AlertStatus' }
+        explain: { type: array, items: { type: string } }
+        features:
+          type: object
+          additionalProperties: { type: number, format: double }
+        details:
+          type: object
+          additionalProperties: true
+        evidence_count: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AlertAction:
+      type: object
+      required: [id, username, from_status, to_status, at]
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        from_status: { $ref: '#/components/schemas/AlertStatus' }
+        to_status: { $ref: '#/components/schemas/AlertStatus' }
+        comment: { type: string, nullable: true }
+        at: { type: string, format: date-time }
+    AlertDetail:
+      allOf:
+        - $ref: '#/components/schemas/Alert'
+        - type: object
+          required: [actions]
+          properties:
+            actions: { type: array, items: { $ref: '#/components/schemas/AlertAction' } }
+    AlertPage:
+      type: object
+      required: [items, total]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Alert' } }
+        total: { type: integer, format: int64 }
+    AlertStatusUpdate:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: '#/components/schemas/AlertStatus' }
+        comment: { type: string, maxLength: 2000 }
+
+    Blob:
+      type: object
+      required: [id, kind, device_id, size, sha256, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        kind: { type: string, enum: [evidence] }
+        alert_id: { type: integer, format: int64, nullable: true }
+        device_id: { type: integer, format: int64 }
+        chunk_id: { type: string, nullable: true }
+        start: { type: string, format: date-time, nullable: true }
+        end: { type: string, format: date-time, nullable: true }
+        size: { type: integer, format: int64 }
+        sha256: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, nullable: true }
+
+    AccessPoint:
+      type: object
+      required: [bssid, classification, first_seen, last_seen]
+      properties:
+        bssid: { type: string }
+        ssid: { type: string, nullable: true }
+        channel: { type: integer, nullable: true }
+        signal_dbm: { type: number, nullable: true }
+        classification: { $ref: '#/components/schemas/ApClassification' }
+        note: { type: string, nullable: true }
+        first_seen: { type: string, format: date-time }
+        last_seen: { type: string, format: date-time }
+        last_device_id: { type: integer, format: int64, nullable: true }
+    AccessPointUpdate:
+      type: object
+      properties:
+        classification: { $ref: '#/components/schemas/ApClassification' }
+        note: { type: string, nullable: true, maxLength: 500 }
+
+    Device:
+      type: object
+      required: [id, name, online, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        online: { type: boolean }
+        last_seen: { type: string, format: date-time, nullable: true }
+        last_heartbeat:
+          allOf: [{ $ref: '#/components/schemas/Heartbeat' }]
+          nullable: true
+        created_at: { type: string, format: date-time }
+
+    # ---- admin
+    User:
+      type: object
+      required: [id, username, role, disabled, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        disabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        last_login_at: { type: string, format: date-time, nullable: true }
+    UserCreate:
+      type: object
+      required: [username, password, role]
+      properties:
+        username: { type: string, pattern: '^[a-zA-Z0-9_.-]{3,64}$' }
+        password: { type: string, minLength: 10, maxLength: 256 }
+        role: { $ref: '#/components/schemas/Role' }
+    UserUpdate:
+      type: object
+      properties:
+        role: { $ref: '#/components/schemas/Role' }
+        password: { type: string, minLength: 10, maxLength: 256 }
+        disabled: { type: boolean }
+
+    Settings:
+      type: object
+      required: [webhook_enabled, retention_features_days, retention_evidence_days, offline_after_seconds]
+      properties:
+        webhook_enabled: { type: boolean }
+        webhook_url: { type: string, nullable: true, maxLength: 1000, description: 'POSTed a JSON alert for each new alert with confidence `rule` or `info`.' }
+        retention_features_days: { type: integer, minimum: 1, maximum: 365 }
+        retention_evidence_days: { type: integer, minimum: 1, maximum: 365 }
+        offline_after_seconds: { type: integer, minimum: 60, maximum: 3600 }
+
+    AuditEntry:
+      type: object
+      required: [id, at, action, target]
+      properties:
+        id: { type: integer, format: int64 }
+        at: { type: string, format: date-time }
+        username: { type: string, nullable: true }
+        action: { type: string, description: 'e.g. alert.status, ap.classify, user.create, settings.update, auth.login' }
+        target: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+    AuditPage:
+      type: object
+      required: [items, total]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+        total: { type: integer, format: int64 }
